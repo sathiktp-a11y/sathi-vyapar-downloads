@@ -1,0 +1,75 @@
+# Sathi Vyapar desktop installer, built on GitHub's Windows machine (2026-12, Oracle ARM master).
+#
+# The ARM master builds everything else - the web app, the API, the Windows resources (scripts/stage.mjs) - and
+# uploads them as one bundle to a DRAFT release of this repo (tools/ops/gh-release.sh build). This job only runs
+# electron-builder's NSIS step, natively on Windows (no Wine), and puts the installer, its blockmap and latest.yml
+# back on the same draft release, where the master fetches them for the regression and the publish.
+# No source code is here: the bundle is the same compiled files the installer itself carries, and a draft release
+# is visible only to this repo's owner until the publish.
+#
+# Kept in the app repo as tools/github/build-desktop.yml; gh-release.sh install-workflow copies it here.
+name: Build desktop installer
+run-name: Build ${{ inputs.tag }} (${{ inputs.feed }})
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release holding bundle-*.tar.gz (desktop-X.Y.Z)
+        required: true
+      feed:
+        description: Update feed baked into the program (desktop = shops, desktop-staging = test builds)
+        required: true
+        default: desktop
+permissions:
+  contents: write
+concurrency:
+  group: desktop-installer
+  cancel-in-progress: false
+jobs:
+  nsis:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SATHI_FEED: ${{ inputs.feed }}
+      BUILDER: 26.15.3
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fetch the bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$SATHI_FEED" in desktop|desktop-staging) ;; *) echo "feed must be desktop or desktop-staging"; exit 1 ;; esac
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'bundle-*.tar.gz' -p 'bundle-*.sha256' -D in
+          (cd in && sha256sum -c bundle-*.sha256)
+          mkdir app && tar xzf in/bundle-*.tar.gz -C app
+          ls app
+      - name: electron-builder (outside the app, so it packs only what the bundle holds)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir builder && cd builder && npm init -y >/dev/null && npm install --no-audit --no-fund electron-builder@$BUILDER
+      - name: Installer
+        shell: bash
+        working-directory: app
+        run: |
+          set -euo pipefail
+          V=$(node -p "require('./package.json').version")
+          [ "desktop-$V" = "$TAG" ] || { echo "bundle is $V, tag is $TAG"; exit 1; }
+          ../builder/node_modules/.bin/electron-builder --win nsis --x64 --config electron-builder.yml --publish never
+          ls -la out
+          grep -q "^version: $V$" out/latest.yml
+          # The update feed baked into the program: shops update from our server, never from GitHub.
+          cat out/win-unpacked/resources/app-update.yml
+          grep -qx "url: https://[a-z]*.myworksphere.in/downloads/$SATHI_FEED" out/win-unpacked/resources/app-update.yml
+      - name: Back to the draft release
+        shell: bash
+        working-directory: app/out
+        run: |
+          set -euo pipefail
+          V=${TAG#desktop-}
+          sha256sum SathiVyapar-Setup-$V.exe SathiVyapar-Setup-$V.exe.blockmap latest.yml > installer-$V.sha256
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber SathiVyapar-Setup-$V.exe SathiVyapar-Setup-$V.exe.blockmap latest.yml installer-$V.sha256
